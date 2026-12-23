@@ -1,0 +1,102 @@
+name: Publish LYNTRA portal
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 11 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: lyntra-portal-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Render public note feeds and sitemap
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html, re, shutil, urllib.request, urllib.parse, xml.etree.ElementTree as ET
+          from pathlib import Path
+          from email.utils import parsedate_to_datetime
+          from datetime import timezone, timedelta
+          out = Path('_site')
+          shutil.copytree('site', out)
+          page = (out / 'index.html').read_text(encoding='utf-8')
+          def entries(account):
+              req = urllib.request.Request('https://note.com/' + account + '/rss', headers={'User-Agent': 'LYNTRA portal RSS reader/1.0', 'Accept': 'application/rss+xml, application/xml, text/xml'})
+              with urllib.request.urlopen(req, timeout=25) as response:
+                  raw = response.read(2000001)
+              if len(raw) > 2000000 or b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper():
+                  raise ValueError('Invalid feed')
+              data = ET.fromstring(raw)
+              result = []
+              seen = set()
+              for item in data.findall('./channel/item'):
+                  title = (item.findtext('title') or '').strip()
+                  link = (item.findtext('link') or '').strip()
+                  u = urllib.parse.urlparse(link)
+                  if u.scheme != 'https' or u.netloc != 'note.com' or not re.fullmatch('/' + re.escape(account) + '/n/n[0-9a-fA-F]+/?', u.path) or not title:
+                      continue
+                  link = 'https://note.com' + u.path.rstrip('/')
+                  if link in seen:
+                      continue
+                  seen.add(link)
+                  date = ''
+                  dt = item.findtext('pubDate')
+                  if dt:
+                      try:
+                          d = parsedate_to_datetime(dt).astimezone(timezone(timedelta(hours=9)))
+                          date = '<time datetime="' + d.date().isoformat() + '">' + d.strftime('%Y/%m/%d') + '</time>'
+                      except (ValueError, TypeError):
+                          pass
+                  img = ''
+                  for node in item.iter():
+                      if node.tag.rsplit('}',1)[-1] not in ('thumbnail','content','enclosure'):
+                          continue
+                      src = (node.get('url') or node.text or '').strip()
+                      parsed = urllib.parse.urlparse(src)
+                      host = parsed.hostname or ''
+                      if parsed.scheme == 'https' and (host == 'note.com' or host.endswith('.st-note.com') or host.endswith('.note.com') or host.endswith('.note-cdn.com')):
+                          img = '<img loading="lazy" width="78" height="52" alt="" src="' + html.escape(src,quote=True) + '">'
+                          break
+                  result.append('<li><a class="entry" href="' + html.escape(link,quote=True) + '">' + img + '<span><strong>' + html.escape(title) + '</strong>' + date + '</span></a></li>')
+                  if len(result) == 5:
+                      break
+              if not result:
+                  raise ValueError('No matching public articles for ' + account)
+              print(account + ': ' + str(len(result)) + ' verified public article links')
+              return ''.join(result)
+          for key, account in [('DJ','dj_lyntra'),('RIN','joyous_quince503')]:
+              start = '<!-- ' + key + '_START -->'
+              end = '<!-- ' + key + '_END -->'
+              if page.count(start) != 1 or page.count(end) != 1:
+                  raise ValueError('Missing unique feed markers')
+              before, rest = page.split(start,1)
+              _, after = rest.split(end,1)
+              page = before + start + entries(account) + end + after
+          (out / 'index.html').write_text(page, encoding='utf-8')
+          (out / 'robots.txt').write_text('User-agent: *\nAllow: /\nSitemap: https://lyntra-b.github.io/sitemap.xml\n', encoding='utf-8')
+          (out / 'portal-sitemap.xml').write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://lyntra-b.github.io/</loc></url></urlset>', encoding='utf-8')
+          (out / 'sitemap.xml').write_text('<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>https://lyntra-b.github.io/portal-sitemap.xml</loc></sitemap><sitemap><loc>https://lyntra-b.github.io/dj-lyntra/sitemap.xml</loc></sitemap></sitemapindex>', encoding='utf-8')
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+    steps:
+      - name: Deploy portal
+        id: deployment
+        uses: actions/deploy-pages@v4
